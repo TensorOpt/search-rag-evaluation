@@ -219,3 +219,6 @@ __marimo__/
 
 logs/
 results/
+
+# Downloaded datasets are not committed
+dataset/fiqa/

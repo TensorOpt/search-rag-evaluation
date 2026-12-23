@@ -88,11 +88,12 @@ class Reranker(ABC):
 class Dataset(ABC):
     """The base every dataset adapter derives from (§3.2).
 
-    The single, format-agnostic dataset seam: a concrete adapter (``WandsDataset``; future
-    Amazon ESCI, BEIR) implements the four abstract methods below and owns its own file parsing,
-    label->gain mapping, and field roles. ``queries``/``documents``/``qrels``/``field_schema`` +
-    ``Qrel(gain: float)`` are enough to describe any graded-relevance IR dataset regardless of
-    on-disk format (TSV, parquet, JSONL, …). Nothing dataset-specific lives on this base.
+    The single, format-agnostic dataset seam: a concrete adapter (``WandsDataset``,
+    ``BeirDataset``; future Amazon ESCI) implements the four abstract methods below and owns its own
+    file parsing, label->gain mapping, and field roles. ``queries``/``documents``/``qrels``/
+    ``field_schema`` + ``Qrel(gain: float)`` are enough to describe any graded-relevance IR dataset
+    regardless of on-disk format (TSV, parquet, JSONL, …). Nothing dataset-specific lives on this
+    base.
 
     Subclasses MUST set two attributes in ``__init__``:
 

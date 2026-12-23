@@ -208,6 +208,23 @@ then **slices** it. Let `g_1..g_m` be the point slice `eval_list[:10]` (`m = len
 > alongside). **Two runs with differing digests, policies, or thresholds are not comparable**, and the
 > report must say so.
 
+> **BEIR datasets: numeric gains, and FiQA ships `irrelevant`.** A BEIR qrel score is the gain,
+> unmapped (`gain = float(rel)`); the default threshold `0.5` makes every score of 1 or more
+> relevant. FiQA's qrels are expected to hold relevant documents only, each with score `1`, as BEIR
+> is commonly described; confirm this on the downloaded file with
+> `cut -f3 dataset/fiqa/qrels/test.tsv | sort | uniq -c`. **The FiQA configuration's policy is
+> `unjudged: irrelevant`** (`config.fiqa.yaml`). The reason: with positive-only qrels, `condensed`
+> drops every non-relevant result as `MISSING`, so `precision@10` and `avg_relevance` no longer move
+> with the ranking (both are `1.0` for any query with a hit), and `ndcg@10` ignores the ranks of the
+> hits: it depends only on how many relevant documents were retrieved. The consequence: a relevant
+> but unjudged document counts as irrelevant, which penalizes a system that finds such documents;
+> `precision@10` and `avg_relevance` are then lower bounds, while `ndcg@10` and recall can be off in
+> either direction, and FiQA's absolute values are not comparable with those of WANDS, which is
+> scored `condensed`. The bias described above for WANDS applies to FiQA too, and is accepted because
+> `condensed` cannot measure ranking on positive-only qrels. On a graded BEIR set (scores 0 to 2)
+> the `2^g − 1` gain of `ndcg@10` differs from the linear gain of `trec_eval`, so those values are
+> not comparable with published BEIR numbers.
+
 > **`irrelevant`-policy DROP behaviour.** Under `condensed`, `avg_relevance`/`ndcg@10`/`precision@10`
 > are `NaN` (dropped) when `m == 0`, i.e. an empty result OR a non-empty **all-MISSING** top-k (a
 > pooling gap) — scoring an all-MISSING top-k `0` would treat MISSING as irrelevant, violating the

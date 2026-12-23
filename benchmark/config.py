@@ -72,6 +72,7 @@ _SECRET_KEY_RE = re.compile(r"(api_key|token|secret|password|credential)", re.IG
 #: LAZILY (Phase 11) so this phase imports no adapter and stays offline (§11).
 DATASET_TARGETS: Mapping[str, str] = {
     "wands": "benchmark.datasets.wands:WandsDataset",
+    "beir": "benchmark.datasets.beir:BeirDataset",
 }
 #: The ``IndexWriter`` (§3.5) per provider — the domain ``Indexer`` (built by the runner) delegates
 #: mapping/field-naming/ingest to it. Resolved LAZILY so swapping the backend is a config-only edit.

@@ -99,7 +99,7 @@ is not stored on `ScoredDoc`, so it cannot drift from the ordering.
 ### 3.2 Dataset
 
 `Dataset` is an **ABC** (`abc.ABC`, in `protocols.py`) — the single, format-agnostic base every
-dataset adapter derives from. A concrete adapter (`WandsDataset`; future Amazon ESCI, BEIR)
+dataset adapter derives from. A concrete adapter (`WandsDataset`, `BeirDataset`; future Amazon ESCI)
 implements the four abstract methods and owns its own **file parsing**, **label→gain mapping**, and
 **field roles**; it sets `name`/`version` in `__init__`.
 
@@ -1036,6 +1036,8 @@ variant,query_id,product_id,score,position
 One file for all pipelines (baseline included). One row per returned doc; `variant` = pipeline id;
 `position` 1-based ascending; ≤ top_k rows per (variant, query). Rows are grouped by variant, baseline
 first, then variants in config order.
+The `product_id` column keeps its frozen name for every dataset: it holds `Document.doc_id` (for a
+BEIR set, the corpus `_id`).
 
 **`metrics_{timestamp}.csv`**
 ```
@@ -1147,6 +1149,9 @@ A single YAML/JSON config declares everything as **explicit, named building bloc
 expander, no sweep. The user reads the config top to bottom and sees exactly which pipelines run. The
 structure is: `dataset` / `services` (named embedders, rerankers, searchers) / `indexer` / `pipelines`
 (one `baseline` + a map of named `variants`) / `stats` / `cutoff` / `top_k` / `cache` (optional, §5.5).
+
+One file is one experiment on one dataset. The example below is `config.yaml` (WANDS);
+`config.fiqa.yaml` is the same experiment over FiQA (§12).
 
 ```yaml
 dataset:
@@ -1300,6 +1305,7 @@ benchmark/
     metrics.py         #   Evaluator, Metrics, QrelIndex
     stats.py           #   Comparator, StatsCfg, ComparisonResult (bootstrap CI, Wilcoxon/permutation, FDR/BH-BY)
   datasets/wands.py    #   WandsDataset (implements Dataset; label->gain; search_text concat)
+  datasets/beir.py     #   BeirDataset (implements Dataset; BEIR layout; numeric qrels)
   config.py            #   config value types + YAML load/resolve + build_pipeline + lazy dotted adapter factories
   runner.py            #   ExperimentRunner (the single execution path, §6)
   io_csv.py            #   write_results_csv / write_metrics_csv / write_comparison_csv / write_run_config
@@ -1313,6 +1319,7 @@ tests/                 # unit tests (offline fakes: no ES, no network; incl. imp
 docs/methodology.md    # evaluation science (metrics, statistics)
 docs/architecture.md   # this document
 dataset/wands/         # query.csv, product.csv, label.csv (gitignored)
+dataset/fiqa/          # corpus.jsonl, queries.jsonl, qrels/<split>.tsv (gitignored)
 ```
 
 **Layers.** `a–g` form a strict acyclic engine: `common` (g) ← `providers` (f) ← `embedding`(c)/
@@ -1364,9 +1371,18 @@ The abstract interface is deliberately format-agnostic; the intended next target
 - **Amazon ESCI:** parquet/CSV; string labels `E`/`S`/`C`/`I` (Exact/Substitute/Complement/Irrelevant)
   → a per-dataset gain mapping via `map_label` (e.g. `{"E":1.0,"S":0.5,"C":0.25,"I":0.0}`); product
   `title`/`description`/`bullets`/`brand` as text fields in its own `field_schema`.
-- **BEIR:** JSONL `corpus`/`queries` + a **numeric** qrels TSV → **no `map_label`**; set
-  `gain = float(rel)` directly. Generic `title`+`text` fields, both marked `SEMANTIC_SOURCE` in
-  `field_schema` so `build_search_text` concatenates them into `search_text`.
+- **BEIR** (shipped; FiQA is its first use): JSONL `corpus`/`queries` + a **numeric** qrels TSV →
+  **no `map_label`**; `gain = float(rel)` directly. Generic `title`+`text` fields, both marked
+  `SEMANTIC_SOURCE` in `field_schema` so `build_search_text` concatenates them into `search_text`
+  (an empty or absent title leaves its newline). Config keys: `name: beir`, `path`, `split`
+  (default `test`: reads `qrels/<split>.tsv`), `version` (default `unversioned`). `queries()` yields
+  only the queries the split judges, since `queries.jsonl` holds every split's. A qrel naming an
+  unknown query is dropped with a warning; one naming an unknown document is kept and counts in `R`.
+  A missing, repeated or non-string `_id`, a missing `text` or one that is not a string, an
+  unexpected qrels header, a qrels row without three columns and a score that is not a finite number
+  raise `ValueError`; a `null` title counts as absent.
+  `config.fiqa.yaml` is the FiQA experiment (its own index; `metrics.unjudged: irrelevant`,
+  methodology.md §7).
 
 None of these touch the pipeline/indexer/evaluator/stats — each is an adapter + config change, and
 `build_search_text` is reused across all three.

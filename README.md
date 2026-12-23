@@ -100,16 +100,19 @@ Every pipeline is an explicit named entry in the config — there is no per-vari
 │   │   ├── metrics.py         # Evaluator, Metrics, QrelIndex
 │   │   └── stats.py           # Comparator (bootstrap CI, Wilcoxon/permutation, FDR/BH-BY)
 │   ├── datasets/
-│   │   └── wands.py           # WandsDataset (label→gain, search_text concat)
+│   │   ├── wands.py           # WandsDataset (label→gain, search_text concat)
+│   │   └── beir.py            # BeirDataset (BEIR layout: FiQA and other BEIR sets)
 │   ├── config.py              # config value types (PipelineCfg/Services/ResolvedConfig, NO expansion) + build_pipeline; YAML/JSON load + resolve; lazy dotted adapter factories
 │   ├── runner.py              # ExperimentRunner — the single execution path
 │   └── io_csv.py              # write_results_csv / write_metrics_csv / write_comparison_csv / write_run_config
 ├── scripts/                   # entry points: wait_for_es.py, fetch_data.py, index.py, run.py, sweep.py
 ├── tests/                     # offline unit tests (fakes — no ES, no network)
 ├── dataset/
-│   └── wands/                 # query.csv, product.csv, label.csv  (NOT in the repo; see below)
+│   ├── wands/                 # query.csv, product.csv, label.csv  (NOT in the repo; see below)
+│   └── fiqa/                  # corpus.jsonl, queries.jsonl, qrels/  (NOT in the repo; see below)
 ├── results/                   # run artifacts land here (gitignored)
 ├── config.yaml                # explicit named pipelines (baseline + variants)
+├── config.fiqa.yaml           # the same experiment over FiQA
 ├── docker-compose.yml         # single-node ElasticSearch
 ├── pyproject.toml             # hatch envs + scripts
 ├── docs/
@@ -222,6 +225,39 @@ cp /tmp/WANDS/dataset/query.csv /tmp/WANDS/dataset/product.csv /tmp/WANDS/datase
 ```
 
 Note that the raw `label.csv` stores the **string** label (`Exact` / `Partial` / `Irrelevant`) and carries a leading `id` column; the numeric gains are **not** in the file. The `WandsDataset` adapter applies the `Exact/Partial/Irrelevant → 1.0/0.5/0.0` label-to-gain mapping at qrel emission (methodology.md §7) and concatenates name + description (+ features) into the canonical `search_text` field, so every variant ranks the same input text.
+
+### FiQA (BEIR format)
+
+The harness also reads any dataset in the [BEIR](https://github.com/beir-cellar/beir) layout; FiQA is the one configured, in `config.fiqa.yaml`:
+
+```
+dataset/fiqa/
+├── corpus.jsonl       # {"_id", "title", "text"} per line
+├── queries.jsonl      # {"_id", "text"} per line, all splits
+└── qrels/test.tsv     # header: query-id, corpus-id, score
+```
+
+The files are **not** committed, and `eval:fetch-data` fetches WANDS only. Download BEIR's FiQA archive by hand:
+
+```bash
+mkdir -p dataset
+curl -L -o /tmp/fiqa.zip https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/fiqa.zip
+md5sum /tmp/fiqa.zip                # 17918ed23cd04fb15047f73e6c3bd9d9
+unzip /tmp/fiqa.zip -d dataset/     # creates dataset/fiqa/
+```
+
+The URL and the MD5 are those of the dataset table in the package description of `beir` 2.2.0 on PyPI.
+
+Then index and run with its config:
+
+```bash
+hatch run eval:index -- --config config.fiqa.yaml
+hatch run eval:run -- --config config.fiqa.yaml
+```
+
+Only the queries judged in `dataset.split` (default `test`) are run. Qrel scores are used as gains unchanged. FiQA is expected to judge relevant documents only, each with score 1; check the file with `cut -f3 dataset/fiqa/qrels/test.tsv | sort | uniq -c`. The FiQA config's policy is therefore `metrics.unjudged: irrelevant` (methodology.md §7): its scores are not comparable in absolute value with those of WANDS. In `result_*.csv` the `product_id` column holds the corpus `_id`. FiQA has about 57,600 documents and 648 test queries (Thakur et al. 2021), and indexing it embeds every document with the configured provider.
+
+`config.fiqa.yaml` has the harness's disk cache on, so a second run is served from `.cache` and never reaches a proxy in front of the providers; set `cache.enabled: false` to measure reuse through one.
 
 ---
 
