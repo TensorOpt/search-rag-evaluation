@@ -20,20 +20,23 @@ The provider->class dispatch tables + the ``make_embedder`` / ``make_reranker`` 
 connectors.
 
 Zero new dependencies (CLAUDE.md — favor stdlib): HTTP is stdlib :mod:`urllib.request` + :mod:`json`.
-The three providers share nearly identical REST shapes, so one :func:`_post_json` (retry/backoff on
-429/5xx, honoring ``Retry-After``) + a :class:`RateLimiter` (``requests_per_minute``) back every
-connector. Imports only the cross-cutting ``benchmark.common.logging_setup`` + stdlib — never a
+The three providers share nearly identical REST shapes, so one :func:`_request_json` (retry/backoff
+on 429/5xx, honoring ``Retry-After`` and ``x-should-retry: false``) + a :class:`RateLimiter`
+(``requests_per_minute``) back every connector. The state call of a caching proxy
+(:func:`fetch_proxy_state`, §5.5) uses it too. Imports only ``benchmark.common`` + stdlib — never a
 backend/dataset (§11).
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
+from benchmark.common.cache import CacheStateError, ProxyState, ProxyUnreachableError
 from benchmark.common.logging_setup import get_logger
 from benchmark.common.protocols import Embedder, RerankClient
 
@@ -41,6 +44,8 @@ logger = get_logger(__name__)
 
 #: Default per-request socket timeout (seconds). Embedding a full batch can be slow; generous.
 _DEFAULT_TIMEOUT = 60.0
+#: Socket timeout of the state call: a proxy may need about 90 seconds to answer it (§5.5).
+_STATE_TIMEOUT = 120.0
 #: Default retry budget for a single request on a retryable status / connection error.
 _DEFAULT_MAX_RETRIES = 5
 #: Base seconds for exponential backoff (``base * 2**attempt``), capped by :data:`_BACKOFF_CAP`.
@@ -103,9 +108,9 @@ class RateLimiter:
         self._next_allowed = now + self._min_interval
 
 
-def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
+def _retry_delay(exc: urllib.error.HTTPError | None, attempt: int) -> float:
     """Seconds to wait before the next retry: honor ``Retry-After`` if present, else exp backoff."""
-    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+    retry_after = exc.headers.get("Retry-After") if exc is not None and exc.headers else None
     if retry_after is not None:
         try:
             return min(float(retry_after), _BACKOFF_CAP)
@@ -115,57 +120,137 @@ def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
     return min(_BACKOFF_BASE * (2**attempt), _BACKOFF_CAP)
 
 
-def _post_json(
+def _error_body(exc: urllib.error.HTTPError) -> str:
+    """The body of an error response; reading it can fail like reading any other."""
+    try:
+        return exc.read().decode("utf-8", errors="replace")
+    except (OSError, http.client.HTTPException) as read_error:
+        return f"(body not read: {type(read_error).__name__})"
+
+
+def _request_json(
     url: str,
-    payload: Mapping[str, Any],
     *,
-    api_key: str,
+    method: str,
+    data: bytes | None,
+    headers: Mapping[str, str],
     provider: str,
     rate_limiter: RateLimiter,
     timeout: float,
     max_retries: int,
-) -> dict[str, Any]:
-    """POST ``payload`` as JSON with bearer auth; parse the JSON response (§3.4).
+    open_url: Callable[..., Any] | None = None,
+    retry_lost: bool = False,
+    log_body: bool = True,
+) -> tuple[Any, Any]:
+    """Send one request, return the parsed JSON body and the response headers (§5.4).
 
-    Retries on a retryable HTTP status (:data:`_RETRYABLE_STATUS`) or a connection-level error, with
-    exponential backoff honoring ``Retry-After`` (:func:`_retry_delay`), up to ``max_retries``. A
-    non-retryable status (e.g. 401/403/400) raises :class:`ProviderError` immediately with the raw
-    body; an exhausted retry budget raises with the last body. Errors are NEVER swallowed.
+    Retried up to ``max_retries`` with exponential backoff honoring ``Retry-After``: a status of
+    :data:`_RETRYABLE_STATUS` unless the response says ``x-should-retry: false``, and a failure that
+    urllib reports as :class:`~urllib.error.URLError` (refused, DNS, a timeout while connecting or
+    sending). Our own timeout while waiting for the response or reading it, a dropped connection and
+    a cut body are retried only with ``retry_lost``: the provider may have done, and billed, the
+    work. Every failure ends as :class:`ProviderError`.
     """
-    data = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
     attempt = 0
     while True:
         rate_limiter.acquire()
-        request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        request = urllib.request.Request(url, data=data, headers=dict(headers), method=method)
+        http_error: urllib.error.HTTPError | None = None
+        failure: Exception
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
+            with (open_url or urllib.request.urlopen)(request, timeout=timeout) as response:
+                raw = response.read()
+                response_headers = response.headers
+            break
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            if exc.code in _RETRYABLE_STATUS and attempt < max_retries:
-                delay = _retry_delay(exc, attempt)
-                logger.warning(
-                    "%s HTTP %s (attempt %d/%d); retrying in %.1fs: %s",
-                    provider, exc.code, attempt + 1, max_retries, delay, body[:200],
-                )
-                time.sleep(delay)
-                attempt += 1
-                continue
-            raise ProviderError(provider, exc.code, url, body) from exc
-        except urllib.error.URLError as exc:
-            # Connection-level failure (DNS, refused, timeout) — no HTTP status. Retryable.
-            reason = str(exc.reason)
-            if attempt < max_retries:
-                delay = min(_BACKOFF_BASE * (2**attempt), _BACKOFF_CAP)
-                logger.warning(
-                    "%s connection error (attempt %d/%d); retrying in %.1fs: %s",
-                    provider, attempt + 1, max_retries, delay, reason,
-                )
-                time.sleep(delay)
-                attempt += 1
-                continue
-            raise ProviderError(provider, None, url, reason) from exc
+            http_error, failure, status = exc, exc, exc.code
+            body = _error_body(exc)
+            final = exc.headers is not None and (
+                exc.headers.get("x-should-retry", "").strip().lower() == "false"
+            )
+            retry = exc.code in _RETRYABLE_STATUS and not final
+        except urllib.error.URLError as exc:  # connection-level, no HTTP status
+            failure, status, body, retry = exc, None, str(exc.reason), True
+        except (OSError, http.client.HTTPException) as exc:  # the request went out, the answer did not arrive
+            failure, status, body, retry = exc, None, f"{type(exc).__name__}: {exc}", retry_lost
+        if not retry or attempt >= max_retries:
+            raise ProviderError(provider, status, url, body) from failure
+        delay = _retry_delay(http_error, attempt)
+        logger.warning(
+            "%s %s (attempt %d/%d); retrying in %.1fs: %s",
+            provider, "connection error" if status is None else f"HTTP {status}",
+            attempt + 1, max_retries, delay, body[:200] if log_body else "",
+        )
+        time.sleep(delay)
+        attempt += 1
+    try:
+        return json.loads(raw.decode("utf-8")), response_headers
+    except ValueError:  # not UTF-8, or not JSON; the body stays out of the error
+        raise ProviderError(provider, 200, url, "the response is not a JSON document") from None
+
+
+# --- the state call of a caching proxy (§5.5) --------------------------------------------------
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect of the state call is an error: urllib would send the token to the new location."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def fetch_proxy_state(
+    proxy_url: str,
+    api_key: str,
+    *,
+    timeout: float = _STATE_TIMEOUT,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+) -> ProxyState:
+    """``GET <proxy_url>/_proxy/state`` with the token of a service behind the proxy (§5.5).
+
+    Raises :class:`CacheStateError`, whose message has the URL and the status, never the token or a
+    response body; its subclass :class:`ProxyUnreachableError` if no HTTP answer came.
+    """
+    url = f"{proxy_url}/_proxy/state"
+    try:
+        answer, _ = _request_json(
+            url,
+            method="GET",
+            data=None,
+            headers={"Authorization": f"Bearer {api_key}"},
+            provider="state",
+            rate_limiter=RateLimiter(None),
+            timeout=timeout,
+            max_retries=max_retries,
+            open_url=urllib.request.build_opener(_NoRedirect).open,
+            retry_lost=True,  # the state call costs no upstream call
+            log_body=False,
+        )
+    except ProviderError as exc:
+        if exc.status == 200:
+            raise CacheStateError(f"state call to {url}: the answer is not JSON") from None
+        outcome = "no HTTP response" if exc.status is None else f"HTTP {exc.status}"
+        if exc.status == 404:
+            outcome += " (the server has no state route, or cache.proxy_url is wrong)"
+        error = ProxyUnreachableError if exc.status is None else CacheStateError
+        raise error(f"state call to {url} failed: {outcome}") from None
+    except ValueError:  # http.client refuses a header value, and its message holds the token
+        raise CacheStateError(
+            f"state call to {url}: the request could not be built; check the URL and the key"
+        ) from None
+    malformed = CacheStateError(f"state call to {url}: malformed answer")
+    if not isinstance(answer, dict) or not {"layer", "state", "epoch"} <= answer.keys():
+        raise malformed
+    layer, state, epoch = answer["layer"], answer["state"], answer["epoch"]
+    if not isinstance(layer, str) or not layer:
+        raise malformed
+    if state == "open":
+        if not isinstance(epoch, str) or not epoch:
+            raise malformed
+        return ProxyState(layer, state, epoch)
+    if state in ("closed", "purged"):
+        return ProxyState(layer, state, None)
+    raise malformed
 
 
 # --- shared settings parsing -------------------------------------------------------------------
@@ -199,17 +284,26 @@ class _Connector:
         self.n_calls = 0
         self.n_docs = 0
         self.n_tokens = 0
+        self._expiry_headers: list[str | None] = []
 
     def _post(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        return _post_json(
+        response, headers = _request_json(
             self.url,
-            payload,
-            api_key=self.api_key,
+            method="POST",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
             provider=self.provider,
             rate_limiter=self.rate_limiter,
             timeout=self.timeout,
             max_retries=self.max_retries,
         )
+        self._expiry_headers.append(headers.get("X-Cache-Expires"))
+        return response
+
+    def take_expiry_headers(self) -> list[str | None]:
+        """``X-Cache-Expires`` of each response since the last take, ``None`` where absent (§5.5)."""
+        taken, self._expiry_headers = self._expiry_headers, []
+        return taken
 
     def _post_counted(self, payload: Mapping[str, Any], *, n_docs: int) -> dict[str, Any]:
         """:meth:`_post` + record the cost counters for the one provider request (§3.4).

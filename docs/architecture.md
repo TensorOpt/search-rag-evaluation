@@ -768,8 +768,8 @@ rerank (`rerank_window_size`); fixed per matrix and recorded.
 ### 5.4 Provider connectors & failure model
 Embeddings and reranking are computed by direct **provider connectors** in
 `benchmark.providers.inference` (§3.4) — the harness calls Cohere / Voyage / OpenAI over stdlib
-`urllib.request` + `json` (zero new dependencies). One shared `_post_json` (bearer auth) + a
-`RateLimiter` back every connector:
+`urllib.request` + `json` (zero new dependencies). One shared `_request_json` + a
+`RateLimiter` back every connector and the state call of a caching proxy (§5.5):
 
 - **Embedders** (`OpenAIEmbedder` / `CohereEmbedder` / `VoyageEmbedder`): `embed_documents` /
   `embed_queries` sub-chunk arbitrary input to a per-provider `batch_size` (OpenAI 2048 / Cohere 96 /
@@ -783,12 +783,19 @@ Embeddings and reranking are computed by direct **provider connectors** in
   raises rather than defaulting to `0`. **OpenAI has no reranker** — `make_reranker("…", "openai", …)`
   raises (§3.4).
 
-**Failure model (errors never swallowed).** `_post_json` retries on a retryable HTTP status (429 +
-transient 5xx) or a connection-level error, with exponential backoff honoring `Retry-After`, up to
-`max_retries`. A non-retryable status (401/403/400) raises `ProviderError` immediately with the raw
-response body; an exhausted retry budget raises with the last body. `ProviderError` carries the
-provider, HTTP status, URL, and raw body so the provider's own error payload is inspectable.
-`RateLimiter` enforces a minimum interval from `settings.rate_limit.requests_per_minute` (serial
+**Failure model (errors never swallowed).** A request is retried, with exponential backoff (1, 2, 4,
+8, 16 s) honoring `Retry-After` (capped at 30 s), up to `max_retries` (default 5, so 6 attempts), on:
+
+- HTTP 429, 500, 502, 503 and 504, unless the response says `x-should-retry: false`, which is final;
+- a failure that urllib reports as `URLError`: a refused connection, DNS, a timeout while connecting
+  or sending.
+
+It is **not** retried, and raises `ProviderError` at once, on any other status (400, 401, 403, 408,
+…) and on the connector's own timeout while awaiting or reading the response, a connection closed
+without an answer, or a body cut short: the provider may have done, and billed, the work.
+`ProviderError` carries the provider, HTTP status (`None` without a complete response), URL, and raw
+body, so the provider's own error payload is inspectable. An exhausted retry budget raises with the
+last body. `RateLimiter` enforces a minimum interval from `settings.rate_limit.requests_per_minute` (serial
 request spacing; a no-op when unset).
 
 ### 5.5 Result & inference caching (optional cross-cutting layer)
@@ -800,9 +807,10 @@ dependency**). Because components are shared across variants (the runner builds 
 re-runs repeat identical work, this preserves computation **within a run and across runs**. It is
 **off unless enabled** in the config.
 
-- **Reproducibility invariant (load-bearing).** The cache is a **pure-function** cache: running with
-  it enabled or disabled yields **byte-identical** metrics — it changes *speed*, never *numbers*
-  (§9.1). Every key captures **every** value-determining input, so a stale value can never be served:
+- **Reproducibility invariant (load-bearing).** For **direct** services (calls that go to the
+  provider) the cache is a **pure-function** cache: running with it enabled or disabled yields
+  **byte-identical** metrics — it changes *speed*, never *numbers* (§9.1). For a service behind a
+  caching proxy see "Behind a caching proxy" below. Every key captures **every** value-determining input, so a stale value can never be served:
   embeddings by provider / model_id / endpoint (`base_url`) / mode (query vs document) / dims / text;
   rerank by provider / model_id / endpoint / query / doc-text; searchers by **index fingerprint**
   (index UUID + doc-count) / leaf-identity / top_k / query. A corrupt/undecodable entry — or an
@@ -818,9 +826,10 @@ re-runs repeat identical work, this preserves computation **within a run and acr
   wrapped automatically (zero cache code); a new **backend** reuses the generic `CachingSearcher` and
   adds only its own small fingerprint/identity glue in `build_searchers`. This upholds DRY/one-path
   (methodology.md §1.4) and Generality (methodology.md §1.4).
-- **Config surface.** One optional block, `cache: { enabled, dir }` (§10) — opt-in (absent →
-  disabled), the shipped config enables it. Clear the cache by deleting the directory (`.cache/`,
-  gitignored). The resolved `cache` config is captured in `run_config_*.json` for provenance and
+- **Config surface.** One optional block, `cache: { enabled, dir, proxy_url }` (§10) — opt-in
+  (absent → disabled), the shipped config enables it. Clear the cache by deleting the directory
+  (`.cache/`, gitignored); `eval:cache-purge` deletes only what came through a caching proxy. The
+  resolved `cache` config is captured in `run_config_*.json` for provenance and
   cannot change metrics.
 
 > **Load-bearing assumption — rerank scoring is pointwise.** `CachingRerankClient` keys per
@@ -830,6 +839,60 @@ re-runs repeat identical work, this preserves computation **within a run and acr
 > key unsound and must run with `CachingRerankClient` gated off (§13).
 
 The store, key derivation, and Decorator internals live in `benchmark/common/cache.py`.
+
+#### Behind a caching proxy
+
+A provider may be reached through a caching proxy that keeps responses itself, says until when
+(`X-Cache-Expires`) and reports its own state (`GET /_proxy/state`). The local cache must then not
+outlive what the proxy holds.
+
+- **Declaring it.** `cache.proxy_url` (§10). A service is *proxied* when its `settings.base_url`
+  starts with that URL plus `/`; every other service is direct and behaves as described above. A
+  `proxy_url` that no service is under is a `ConfigError`. With the cache on, a response with
+  `X-Cache-Expires` to a service that is not proxied ends the run.
+- **The invariant.** For a proxied service the local cache replays what the proxy held at the run's
+  state check: an expired entry is never served, and a replaced or purged one is served at most until
+  the next run's check. Cache on and cache off agree for that state. The exceptions are changes at the
+  proxy during the run, an offline run, and an epoch that comes back to an earlier value.
+- **State check.** A *run* is each opening of the cache (`eval:index`, `eval:run`, `eval:sweep`, once
+  per process; not `--dry-run`). It asks `GET <proxy_url>/_proxy/state` once per distinct `api_key`,
+  in the order of the configuration (bearer, no body, 120 s timeout, no redirects, 6 attempts as in §5.4 and also after a timeout or a
+  dropped connection). The answer is `{"layer", "state", "epoch"}`. With the cache disabled there is
+  no state call.
+- **Namespaces.** Entries of a proxied service are stored per (proxy URL, layer, epoch), each with
+  its expiry. A new epoch deletes the layer's other namespaces; a token that reports a new layer
+  deletes the old one; expired entries are deleted in every namespace. All of this happens only after
+  every state call has succeeded, in one transaction.
+- **Any other outcome ends the run** (exit 1): `closed`, `purged`, a failed call, a malformed answer,
+  or two epochs for one layer. Every token is still asked first, so that each purged layer is learned
+  of; only a call without an HTTP answer (timeout, dropped or refused connection) stops the asking.
+  The namespaces and records of every purged layer are then deleted, nothing else is, no record is
+  written, and the message names each service that was not `open`.
+- **Expiry.** `X-Cache-Expires` is an RFC 3339 UTC time to the second, or `never`. One call of a
+  wrapper can span several requests: all its items get the earliest date, `never` only if every
+  response said so. If any response lacks the header, or it is malformed (a warning), the values are
+  used and not kept.
+- **Vector length.** An embedder without `settings.dims` probes it once per process. An online run
+  records it like an entry, in the service's namespace with the expiry of the probe's response; only
+  an offline run reads it. Adding `settings.dims` later changes every embedding key of the service,
+  so the corpus is embedded again.
+- **Search lists.** A vector searcher whose embedder is proxied stores its lists in that embedder's
+  namespace with the expiry of the query vector, and does not keep one whose query vector is not kept.
+  Lexical lists are direct.
+- **Outside this:** the Elasticsearch index holds vectors that came through the proxy. Neither expiry
+  nor `eval:cache-purge` touches it.
+- **Offline (`--offline`).** No state call and no provider call: the namespace of the last successful
+  check is used (a warning says when that was), expiry still holds, and a miss ends the run. Without
+  such a check for a proxied service the run ends. It needs the cache, and the same key variables.
+- **On disk.** Besides `kv` (direct entries), a table `proxied` and a table `proxy_state`, where a
+  token stands as a SHA-256 digest. A proxied service never reads `kv`, and deletes there the key it
+  looks up: that row was fetched before the service was proxied.
+- **Purge.** `eval:cache-purge -- [--dir .cache] (--list | --layer <uid> | --all)`, with no run going
+  on and without network or key variables. `--list` prints the namespaces and changes nothing.
+  `--layer` deletes the namespaces of that layer uid under every epoch and every proxy URL in the
+  directory, with their state records; `--all` deletes all of them. Both rewrite the file so that the
+  deleted bytes are gone. Direct entries are kept. (A run that learns of a purged layer overwrites
+  what it deletes and empties the write-ahead log, without rewriting the file.)
 
 ### 5.6 Cost & latency profiling and parameter sweeps (optional cross-cutting layers)
 
@@ -1137,9 +1200,10 @@ takes **precedence** over the degenerate-note branches. The 14 columns are froze
   stable tie-break on `doc_id` in each `Searcher.search` (score desc, doc_id asc, §9.1); idempotent
   indexing (`_id = product_id`); recorded ES/endpoint versions.
 - **Caching does not affect numbers:** the optional disk cache (§5.5) memoizes embeddings / rerank
-  scores / searcher results as a **pure-function** cache — a run with the cache enabled or disabled
-  produces **byte-identical** metrics, so it never affects reproducibility. The resolved `cache` config
-  (`enabled`, `dir`) is captured in `run_config_{timestamp}.json` (§5.5).
+  scores / searcher results. For direct services it is a **pure-function** cache — a run with the
+  cache enabled or disabled produces **byte-identical** metrics. For a service behind a caching proxy
+  it replays what the proxy held at the run's check (§5.5). The resolved `cache` config
+  (`enabled`, `dir`, `proxy_url`) is captured in `run_config_{timestamp}.json` (§5.5).
 
 ---
 
@@ -1254,10 +1318,11 @@ indexer builds a field for each `Embedder` the runner passes to the `indexing.In
 (one per configured `embedder` service), and reaches ES from this block. (A pure vector store would
 need a per-store indexing model instead — deferred, §12/§13.)
 
-**`cache`** (optional, §5.5) — a two-key block, `cache: { enabled: <bool>, dir: <path> }`, enabling
+**`cache`** (optional, §5.5) — a block `cache: { enabled: <bool>, dir: <path>, proxy_url: <url> }`, enabling
 the disk cache that memoizes embeddings / rerank scores / searcher result lists. Absent → disabled (a
-cold run); `dir` defaults to `.cache` (gitignored). It is a **pure-function** cache — enabling it never
-changes metrics (§9.1) — so it is a speed knob, not part of the experiment definition. Clear it by
+cold run); `dir` defaults to `.cache` (gitignored). For direct services enabling it never changes
+metrics (§9.1), so it is a speed knob, not part of the experiment definition. `proxy_url` (optional,
+an http(s) URL) names a caching proxy that services' `base_url`s are under (§5.5). Clear the cache by
 deleting `dir`.
 
 **Pipeline field rules (validated at load; a violation raises a clear `ConfigError`, exhaustive — no
@@ -1315,6 +1380,7 @@ scripts/               # entry points / composition layer — thin CLIs over the
   index.py             #   eval:index — build/populate the index (ExperimentRunner.build_index)
   run.py               #   eval:run — the standard run (--config / --output-dir / --dry-run / --profile)
   sweep.py             #   eval:sweep — one-shot diagnostic parameter sweeps (§5.6)
+  cache_purge.py       #   eval:cache-purge: delete cached entries of proxied services (§5.5)
 tests/                 # unit tests (offline fakes: no ES, no network; incl. import-graph + schema lint)
 docs/methodology.md    # evaluation science (metrics, statistics)
 docs/architecture.md   # this document

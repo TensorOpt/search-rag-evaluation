@@ -110,3 +110,10 @@ class FakeReranker(Reranker):
     def rerank(self, query: str, candidates: Sequence[ScoredDoc]) -> list[ScoredDoc]:
         self.rerank_calls.append((query, tuple(c.doc_id for c in candidates)))
         return list(reversed(candidates))
+
+
+@pytest.fixture
+def local_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep requests to 127.0.0.1 away from any HTTP proxy of the environment."""
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")

@@ -606,6 +606,7 @@ def build_searchers(
     index_version = _index_version(client, index) if cache is not None else None  # fetched ONCE
     out: dict[str, Searcher] = {}
     for name, kind, embedder_id in specs:
+        query_embedder: CachingEmbedder | None = None
         if kind == "lexical":
             leaf: Searcher = LexicalSearcher(
                 client, index, [mapping.search_text_field], msearch_chunk_size=msearch_chunk_size
@@ -622,11 +623,12 @@ def build_searchers(
             )
             # cache_identity only exists on the CachingEmbedder that make_embedders(...) mints under
             # the SAME cache handle (§5); a bare embedder (cache is None) is never asked for it.
+            query_embedder = None if cache is None else cast(CachingEmbedder, embedder)
             identity = (
                 ""
-                if cache is None
+                if query_embedder is None
                 else f"knn:{field}:num_candidates={num_candidates}:"
-                f"emb={cast(CachingEmbedder, embedder).cache_identity}"
+                f"emb={query_embedder.cache_identity}"
             )
         else:
             raise ValueError(
@@ -636,7 +638,10 @@ def build_searchers(
             out[name] = leaf
         else:
             assert index_version is not None  # always set when cache is active (fetched above)
-            out[name] = CachingSearcher(leaf, cache, index_version=index_version, identity=identity)
+            out[name] = CachingSearcher(
+                leaf, cache, index_version=index_version, identity=identity,
+                query_embedder=query_embedder,
+            )
     return out
 
 

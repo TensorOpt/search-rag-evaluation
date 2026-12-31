@@ -25,6 +25,7 @@ packages = ["benchmark"]
 #   index                    : build/populate the ES index (embeds the corpus).
 #   run                      : execute all configured pipelines and write artifacts.
 #   sweep                    : one-shot diagnostic parameter sweeps (non-frozen).
+#   cache-purge              : delete cached entries of services behind a caching proxy.
 # Helper scripts live under the top-level scripts/ package so that benchmark/
 # stays exactly the docs/architecture.md §11 module set.
 # ---------------------------------------------------------------------------
@@ -38,6 +39,8 @@ index = "python -m scripts.index {args}"
 run = "python -m scripts.run {args}"
 # eval:sweep — one-shot diagnostic parameter sweeps, reusing the runner. NON-frozen.
 sweep = "python -m scripts.sweep {args}"
+# eval:cache-purge: delete the cached entries of services behind a caching proxy.
+cache-purge = "python -m scripts.cache_purge {args}"
 
 # ---------------------------------------------------------------------------
 # dev environment — lint / type-check / test (plan §5).
