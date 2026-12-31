@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import argparse
 
-from benchmark.config import load_config
+from benchmark.config import ConfigError, load_config
+from benchmark.common.cache import CacheStateError
 from benchmark.common.logging_setup import get_logger, setup_logging
 from benchmark.runner import ExperimentRunner, IndexNotReadyError
 
@@ -36,6 +37,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "diagnostics.cost_latency manifest block. Off by default (a standard run stays byte-identical). "
         "Profile a COLD-cache run for a full read — a warm cache reports ~0 marginal API cost",
     )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="call no provider and no proxy: serve from the cache, end the run on a miss",
+    )
     return parser.parse_args(argv)
 
 
@@ -53,9 +59,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        ExperimentRunner().run(cfg, output_dir=args.output_dir, profile=args.profile)
-    except IndexNotReadyError as exc:
-        # The index isn't built/complete — a config/workflow error, not a crash. Clear message, exit 1.
+        ExperimentRunner(offline=args.offline).run(
+            cfg, output_dir=args.output_dir, profile=args.profile
+        )
+    except (IndexNotReadyError, CacheStateError, ConfigError) as exc:
+        # The index isn't built/complete, or the cache's state ends the run (a config/workflow error,
+        # not a crash). Clear message, exit 1.
         log.error("%s", exc)
         return 1
     return 0

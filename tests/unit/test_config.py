@@ -431,3 +431,57 @@ def test_unknown_searchers_provider_raises() -> None:
     # The unknown-provider dispatch guard fires before mapping/services are touched.
     with pytest.raises(ConfigError, match="unknown indexer provider"):
         make_searchers({"provider": "vespa"}, None, None, embedders={})
+
+
+# --- cache.proxy_url ---------------------------------------------------------------------------
+
+
+def _proxied_raw(proxy_url: str, base_url: str) -> dict[str, Any]:
+    raw = _parsed()
+    raw["cache"] = {"enabled": True, "proxy_url": proxy_url}
+    raw["services"][0]["embedder"]["settings"]["base_url"] = base_url
+    return raw
+
+
+def test_proxy_url_default_none() -> None:
+    assert resolve_config(_parsed()).cache.proxy_url is None
+
+
+@pytest.mark.parametrize("proxy_url", ["http://p:8080", "http://p:8080/"])
+def test_service_under_proxy_url_is_proxied(proxy_url: str) -> None:
+    cfg = resolve_config(_proxied_raw(proxy_url, "http://p:8080/v1/embed"))
+    assert cfg.cache.proxy_url == "http://p:8080"
+
+
+@pytest.mark.parametrize(
+    "base_url", ["http://p:80801/v1/embed", "http://other/v1/embed", "http://p:8080"]
+)
+def test_proxy_url_matching_no_service_is_an_error(base_url: str) -> None:
+    with pytest.raises(ConfigError, match="proxy_url"):
+        resolve_config(_proxied_raw("http://p:8080", base_url))
+
+
+@pytest.mark.parametrize("proxy_url", ["p:8080", 8080, ""])
+def test_proxy_url_must_be_an_http_url(proxy_url: Any) -> None:
+    with pytest.raises(ConfigError, match="proxy_url"):
+        resolve_config(_proxied_raw(proxy_url, "p:8080/v1/embed"))
+
+
+@pytest.mark.parametrize(
+    "proxy_url",
+    [
+        "https://", "http://:80", "http://h:99999", "http://h:0", "http://h:abc", "http://h:",
+        "http://h?x=1", "http://h?", "http://h#f", "http://user:hunter2@h", "http://@h",
+        "http://h /x", " http://h", "http://h\n", "http://[::1",
+    ],
+)
+def test_proxy_url_needs_a_host_and_nothing_that_is_no_part_of_a_base(proxy_url: str) -> None:
+    with pytest.raises(ConfigError, match="cache.proxy_url must be") as excinfo:
+        resolve_config(_proxied_raw(proxy_url, proxy_url.rstrip("/") + "/v1/embed"))
+    assert "hunter2" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("proxy_url", ["https://h", "http://127.0.0.1:65535", "http://[::1]:80/base"])
+def test_proxy_url_accepts_a_host_port_and_path(proxy_url: str) -> None:
+    cfg = resolve_config(_proxied_raw(proxy_url, proxy_url + "/v1/embed"))
+    assert cfg.cache.proxy_url == proxy_url

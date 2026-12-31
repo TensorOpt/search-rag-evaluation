@@ -237,6 +237,7 @@ def write_run_config(
     # its ``${VAR}`` placeholder (``${REDACTED}`` backstop if the lookup misses). Redaction is by key
     # name and unconditional, so a secret value can never pass through even if a ref is absent.
     refs = payload.pop("secret_env_refs", {})
+    payload.get("services", {}).pop("order", None)  # how open_cache orders its calls, no setting
     _redact_secrets(payload, refs)
     # omit the wilcoxon-only params from the serialized stats block when the test isn't
     # wilcoxon, so a permutation-run manifest never implies Wilcoxon was used. The StatsCfg fields

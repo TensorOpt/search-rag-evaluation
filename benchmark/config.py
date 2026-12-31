@@ -33,12 +33,22 @@ import os
 import re
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit
 
 import yaml
 
-from benchmark.common.cache import CachingEmbedder, CachingRerankClient, DiskCache
+from benchmark.common.cache import (
+    CacheStateError,
+    CachingEmbedder,
+    CachingRerankClient,
+    DiskCache,
+    Namespace,
+    ProxyUnreachableError,
+    token_digest,
+)
 from benchmark.common.logging_setup import get_logger
 from benchmark.common.models import IndexMapping
 from benchmark.common.protocols import Embedder, Reranker, RerankClient, Searcher
@@ -154,6 +164,14 @@ class Services:
     embedders: Mapping[str, EmbedderCfg]
     rerankers: Mapping[str, RerankerCfg]
     searchers: Mapping[str, SearcherCfg]
+    #: Every service name as the configuration lists them; kept out of the run manifest.
+    order: tuple[str, ...] = ()
+
+    def connectors(self) -> list[EmbedderCfg | RerankerCfg]:
+        """Embedders and rerankers in the order of the configuration (§5.5)."""
+        found: dict[str, EmbedderCfg | RerankerCfg] = {**self.embedders, **self.rerankers}
+        listed = [found.pop(name) for name in self.order if name in found]
+        return [*listed, *found.values()]
 
     def embedder(self, name: str) -> EmbedderCfg:
         if name not in self.embedders:
@@ -214,6 +232,9 @@ class CacheCfg:
 
     enabled: bool = False
     dir: str = ".cache"
+    #: The URL of a caching proxy, without a trailing slash. A service whose ``base_url`` is under it
+    #: is proxied: its entries follow the proxy's state and expiry (§5.5).
+    proxy_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -407,8 +428,6 @@ def resolve_config(raw: Mapping[str, Any], *, timestamp: str | None = None) -> R
     ``${VAR}`` placeholders are substituted here too (safe to call on a raw parsed mapping).
     ``timestamp`` defaults to a fresh UTC run stamp; the runner passes the run's single timestamp.
     """
-    from datetime import datetime, timezone
-
     secret_env_refs: dict[str, str] = {}
     cfg = _substitute_env(dict(raw), refs=secret_env_refs)
 
@@ -427,6 +446,7 @@ def resolve_config(raw: Mapping[str, Any], *, timestamp: str | None = None) -> R
     cache = CacheCfg(
         enabled=bool(raw_cache.get("enabled", False)),
         dir=str(raw_cache.get("dir", ".cache")),
+        proxy_url=_resolve_proxy_url(raw_cache.get("proxy_url"), services),
     )
     metrics = _resolve_metrics(cfg.get("metrics"))
 
@@ -446,6 +466,46 @@ def resolve_config(raw: Mapping[str, Any], *, timestamp: str | None = None) -> R
         metrics=metrics,
         secret_env_refs=secret_env_refs,
     )
+
+
+def _is_proxied(settings: Mapping[str, Any], proxy_url: str) -> bool:
+    return str(settings.get("base_url", "")).startswith(proxy_url + "/")
+
+
+def _is_base_url(url: str) -> bool:
+    """Whether ``url`` can be the start of a service's ``base_url`` and of the state call's URL."""
+    if any(char.isspace() for char in url) or "?" in url or "#" in url:
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:  # an unclosed IPv6 bracket, or a port that is no number or too large
+        return False
+    return (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and "@" not in parts.netloc
+        and not parts.netloc.endswith(":")
+        and port != 0
+    )
+
+
+def _resolve_proxy_url(raw: Any, services: Services) -> str | None:
+    """Validate ``cache.proxy_url`` (§10): an http(s) URL with at least one service under it."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not _is_base_url(raw):
+        # The value is not repeated: it could hold a password.
+        raise ConfigError(
+            "cache.proxy_url must be an http:// or https:// URL with a host, without user, query, "
+            "fragment or space, and with a valid port if it has one"
+        )
+    proxy_url = raw.rstrip("/")
+    if not any(_is_proxied(cfg.settings, proxy_url) for cfg in services.connectors()):
+        raise ConfigError(
+            f"cache.proxy_url {proxy_url!r}: no embedder or reranker has a settings.base_url under it"
+        )
+    return proxy_url
 
 
 #: Valid ``metrics.unjudged`` policies (§7). Exhaustive — anything else is a ConfigError.
@@ -485,6 +545,7 @@ def _resolve_services(entries: Any) -> Services:
     embedders: dict[str, EmbedderCfg] = {}
     rerankers: dict[str, RerankerCfg] = {}
     searchers: dict[str, SearcherCfg] = {}
+    order: list[str] = []
 
     for entry in entries:
         if not isinstance(entry, Mapping) or len(entry) != 1:
@@ -496,6 +557,7 @@ def _resolve_services(entries: Any) -> Services:
         if not isinstance(body, Mapping):
             raise ConfigError(f"service entry {kind!r} must map to a mapping of settings")
         name = _require(body, "name", f"{kind} service")
+        order.append(name)
         if kind == "embedder":
             _reject_duplicate(name, embedders, rerankers, searchers)
             embedders[name] = _resolve_embedder(body)
@@ -521,7 +583,9 @@ def _resolve_services(entries: Any) -> Services:
                 f"unknown service entry kind {kind!r}; expected embedder | reranker | searcher"
             )
 
-    return Services(embedders=embedders, rerankers=rerankers, searchers=searchers)
+    return Services(
+        embedders=embedders, rerankers=rerankers, searchers=searchers, order=tuple(order)
+    )
 
 
 def _reject_duplicate(
@@ -811,7 +875,9 @@ def make_index_writer(indexer_cfg: Mapping[str, Any]) -> Any:
     return _resolve_target(target)(indexer_cfg)
 
 
-def open_cache(cache_cfg: CacheCfg) -> DiskCache | None:
+def open_cache(
+    cache_cfg: CacheCfg, services: Services | None = None, *, offline: bool = False
+) -> DiskCache | None:
     """Open the live persistent cache from ``cache_cfg`` (docs/architecture.md §5.5).
 
     Returns ``None`` ONLY when caching is disabled (the factories then skip wrapping entirely — a
@@ -820,16 +886,145 @@ def open_cache(cache_cfg: CacheCfg) -> DiskCache | None:
     turned on that cannot open is a hard error — never a silent degrade to a slower cacheless run
     that the user would only diagnose through the symptom (CLAUDE.md exception convention: an
     unexpected condition is raised with context, not suppressed).
+
+    Opening the cache starts a run for the services under ``cache.proxy_url``: their state is
+    checked, or with ``offline`` taken from the last check (:func:`_apply_proxy_state`, §5.5).
     """
     if not cache_cfg.enabled:
+        if offline:
+            raise ConfigError("--offline needs the cache: set cache.enabled: true")
         return None
     try:
-        return DiskCache(cache_cfg.dir)
+        cache = DiskCache(cache_cfg.dir, offline=offline)
     except sqlite3.DatabaseError as exc:  # corrupt / unopenable DB — unexpected; surface it, never hide it
         raise RuntimeError(
             f"cache at {cache_cfg.dir!r} is enabled but unusable ({exc}); it is likely corrupt — "
             f"delete it (`rm -rf {cache_cfg.dir}`) and re-run, or set cache.enabled: false"
         ) from exc
+    try:
+        _apply_proxy_state(cache, cache_cfg.proxy_url, services)
+    except BaseException:
+        cache.close()
+        raise
+    return cache
+
+
+def _apply_proxy_state(cache: DiskCache, proxy_url: str | None, services: Services | None) -> None:
+    """Give each proxied service its namespace for this run and drop what may no longer be used (§5.5).
+
+    One state call per distinct token, in the order of the configuration. Nothing is deleted and no
+    record is written unless every call answered ``open``, except for the namespaces and records of a
+    purged layer. Offline, the last record of each token stands in for the call.
+    """
+    if proxy_url is None:
+        cache.delete_expired()
+        return
+    if services is None:
+        raise ValueError("open_cache needs the services when cache.proxy_url is set")
+    tokens = {
+        cfg.name: str(_require(cfg.settings, "api_key", f"service {cfg.name!r}"))
+        for cfg in services.connectors()
+        if _is_proxied(cfg.settings, proxy_url)
+    }
+
+    if cache.offline:
+        for name, token in tokens.items():
+            record = cache.state_record(proxy_url, token_digest(proxy_url, token))
+            if record is None:
+                raise CacheStateError(
+                    f"offline run: service {name!r} has no record of a state check at {proxy_url}; "
+                    "run once without --offline"
+                )
+            checked = datetime.fromtimestamp(record.checked_at, UTC)
+            logger.warning(
+                "offline run: the state of service %r was last checked %s; what was replaced or "
+                "purged at the proxy since is still served",
+                name, checked.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+            cache.namespaces[name] = Namespace(proxy_url, record.layer, record.epoch)
+        cache.delete_expired()
+        return
+
+    open_states = _ask_states(cache, proxy_url, tokens)
+    epoch_by_layer: dict[str, str] = {}
+    for name, token in tokens.items():
+        layer, _, epoch = open_states[token]
+        if epoch_by_layer.setdefault(layer, epoch) != epoch:
+            raise CacheStateError(
+                f"service {name!r}: two tokens of one layer at {proxy_url} reported different "
+                "epochs; the layer changed while the run started, run again"
+            )
+    cache.apply_state(
+        proxy_url,
+        {
+            token_digest(proxy_url, token): (layer, epoch)
+            for token, (layer, _, epoch) in open_states.items()
+        },
+    )
+    cache.namespaces = {
+        name: Namespace(proxy_url, open_states[token].layer, open_states[token].epoch)
+        for name, token in tokens.items()
+    }
+
+
+def _ask_states(
+    cache: DiskCache, proxy_url: str, tokens: Mapping[str, str]
+) -> dict[str, Any]:
+    """The state of each distinct token of ``tokens`` (service name -> token), all ``open`` (§5.5).
+
+    Every token is asked also after one that ends the run, so that each purged layer is learned of;
+    only a call without an HTTP answer stops the asking. Then the namespaces of the purged layers are
+    deleted, and a :class:`CacheStateError` names every service whose answer was not ``open``.
+    """
+    fetch = _resolve_target("benchmark.providers.inference:fetch_proxy_state")
+    answers: dict[str, Any] = {}
+    failures: list[str] = []
+    purged_layers: set[str] = set()
+    for token in dict.fromkeys(tokens.values()):
+        names = [name for name, other in tokens.items() if other == token]
+        who = ("service " if len(names) == 1 else "services ") + ", ".join(map(repr, names))
+        try:
+            answer = fetch(proxy_url, token)
+        except ProxyUnreachableError as exc:
+            failures.append(f"{who}: {exc}")
+            break
+        except CacheStateError as exc:
+            failures.append(f"{who}: {exc}")
+            continue
+        if answer.state == "open":
+            answers[token] = answer
+        elif answer.state == "closed":
+            failures.append(f"{who}: the layer at {proxy_url} is closed")
+        elif answer.state == "purged":
+            purged_layers.add(answer.layer)
+            failures.append(f"{who}: the layer at {proxy_url} is purged")
+        else:
+            failures.append(f"{who}: unknown layer state {answer.state!r} at {proxy_url}")
+    if purged_layers:
+        _delete_purged(cache, proxy_url, purged_layers)
+    if failures:
+        raise CacheStateError("; ".join(failures))
+    return answers
+
+
+def _delete_purged(cache: DiskCache, proxy_url: str, layers: set[str]) -> None:
+    """Delete the local entries of purged layers, bytes included. No VACUUM: it would keep other runs
+    that share the file from writing for too long. A file that another process holds is warned about
+    and does not replace the message that ends the run."""
+    try:
+        total = 0
+        for layer in sorted(layers):
+            deleted = cache.delete_proxied(layer=layer, proxy_url=proxy_url)
+            logger.info("deleted %d local entries of the purged layer %s", deleted, layer)
+            total += deleted
+        if total:
+            cache.checkpoint()
+    except (CacheStateError, sqlite3.OperationalError) as exc:
+        logger.warning(
+            "the local entries of a purged layer are not gone from the file (%s); run "
+            "eval:cache-purge when no run is going on",
+            exc,
+        )
 
 
 def make_searchers(
@@ -908,6 +1103,8 @@ def make_embedders(services: Services, *, cache: DiskCache | None = None) -> dic
                 model_id=str(cfg.settings["model_id"]),  # present iff make(...) succeeded
                 endpoint=cfg.settings.get("base_url"),  # None -> connector default (§6)
                 dims=int(dims) if dims is not None else None,
+                namespace=cache.namespaces.get(name),
+                take_expiry_headers=inner.take_expiry_headers,
             )
     return out
 
@@ -932,5 +1129,8 @@ def make_rerankers(services: Services, *, cache: DiskCache | None = None) -> dic
                 provider=cfg.provider,
                 model_id=str(cfg.settings["model_id"]),
                 endpoint=cfg.settings.get("base_url"),
+                service=name,
+                namespace=cache.namespaces.get(name),
+                take_expiry_headers=inner.take_expiry_headers,
             )
     return out

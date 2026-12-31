@@ -237,7 +237,16 @@ class IndexNotReadyError(RuntimeError):
 
 
 class ExperimentRunner:
-    """Runs the whole benchmark for a resolved config, the single execution path (§6)."""
+    """Runs the whole benchmark for a resolved config, the single execution path (§6).
+
+    ``offline`` opens the cache without calling a proxy or a provider (§5.5). :meth:`build_index`
+    uses a ``cache`` passed in here instead of opening one, so that a sweep, which opens its own,
+    checks the proxy's state once. :meth:`run` always opens the cache itself.
+    """
+
+    def __init__(self, *, offline: bool = False, cache: Any = None) -> None:
+        self.offline = offline
+        self._cache = cache
 
     def build_index(self, cfg: ResolvedConfig) -> tuple[Any, Any, Any, dict[str, Any]]:
         """Build the index (§3.5 ensure_index→embed→bulk_index); return (dataset, writer, mapping, embedders).
@@ -257,7 +266,12 @@ class ExperimentRunner:
         # Open the cache (None when disabled/corrupt, §5/§7) so re-indexing an unchanged corpus reuses
         # its document embeddings; close it in `finally`. build_index builds NO searchers, so only the
         # embedders are wrapped here (no index-fingerprint fetch).
-        cache = config.open_cache(cfg.cache)
+        own_cache = self._cache is None
+        cache = (
+            config.open_cache(cfg.cache, cfg.services, offline=self.offline)
+            if own_cache
+            else self._cache
+        )
         try:
             embedders = config.make_embedders(cfg.services, cache=cache)  # name -> Embedder connector (§3.4)
             logger.info(
@@ -269,7 +283,7 @@ class ExperimentRunner:
             mapping = Indexer(writer, list(embedders.values())).build(dataset)
             return dataset, writer, mapping, embedders
         finally:
-            if cache is not None:
+            if own_cache and cache is not None:
                 cache.close()
 
     def _build_search_context(
@@ -430,7 +444,7 @@ class ExperimentRunner:
         # The composition layer owns the live cache resource: open it here (None when disabled or on a
         # corrupt DB, §5.5), thread it into the factories that wrap the connectors + searcher leaves,
         # and CLOSE it in `finally`.
-        cache = config.open_cache(cfg.cache)
+        cache = config.open_cache(cfg.cache, cfg.services, offline=self.offline)
         try:
             ctx = self._build_search_context(cfg, cache, profile=profile)
             profiler = _Profiler(cfg, ctx) if profile else None

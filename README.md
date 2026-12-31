@@ -257,7 +257,7 @@ hatch run eval:run -- --config config.fiqa.yaml
 
 Only the queries judged in `dataset.split` (default `test`) are run. Qrel scores are used as gains unchanged. FiQA is expected to judge relevant documents only, each with score 1; check the file with `cut -f3 dataset/fiqa/qrels/test.tsv | sort | uniq -c`. The FiQA config's policy is therefore `metrics.unjudged: irrelevant` (methodology.md §7): its scores are not comparable in absolute value with those of WANDS. In `result_*.csv` the `product_id` column holds the corpus `_id`. FiQA has about 57,600 documents and 648 test queries (Thakur et al. 2021), and indexing it embeds every document with the configured provider.
 
-`config.fiqa.yaml` has the harness's disk cache on, so a second run is served from `.cache` and never reaches a proxy in front of the providers; set `cache.enabled: false` to measure reuse through one.
+`config.fiqa.yaml` has the harness's disk cache on, so a second run is served from `.cache`. A caching proxy declared with `cache.proxy_url` gets only one state call per run for what is cached here; set `cache.enabled: false` to measure reuse through one.
 
 ---
 
@@ -339,8 +339,30 @@ cache:
 ```
 
 - **Enable / disable:** set `cache.enabled` (or omit the block for a cold run — disabled).
-- **Clear:** `rm -rf .cache/` (or delete `.cache/inference.sqlite`). It is gitignored; there is no dedicated command.
+- **Clear:** `rm -rf .cache/` (or delete `.cache/inference.sqlite`). It is gitignored. `eval:cache-purge` deletes only what came through a caching proxy (below).
 - **Note:** the key uses the model *name*, not its weights — if a provider silently retrains a model behind a stable alias, clear the cache. An enabled cache that cannot be trusted **fails fast**: an unopenable cache file or a corrupt/undecodable entry **raises** (never a silent degrade to a slower cacheless run — architecture.md §5.5). Remedy: delete `.cache/inference.sqlite` and re-run.
+
+#### Behind a caching proxy
+
+If providers are reached through a caching proxy that sends `X-Cache-Expires` and serves `GET /_proxy/state`, say so, and the local cache follows the proxy (details → architecture.md §5.5):
+
+```yaml
+services:
+  - embedder: { name: cohere, provider: cohere, settings: { api_key: "${PROXY_TOKEN}", model_id: embed-english-v3.0, base_url: "https://proxy.example/v2/embed", timeout: 630 } }
+cache:
+  enabled: true
+  proxy_url: https://proxy.example   # services whose base_url is under it are proxied
+```
+
+The `base_url` path is the one your proxy serves for that provider. Set a `timeout` above the proxy's own limit for a provider call (630 s here), so that its error arrives before the harness gives up: the harness does not retry its own timeout.
+
+- Each run asks the proxy for its state once per token. The run ends if a layer is closed or purged, or if a call fails; the local entries of a purged layer are deleted.
+- Entries expire when the proxy says so, and are dropped when the proxy's epoch changes. A response without `X-Cache-Expires` is used and not kept.
+- `--offline` (on `eval:index`, `eval:run`, `eval:sweep`) calls neither a provider nor the proxy. It uses what the last successful check allowed, and a miss ends the run. Entries replaced or purged at the proxy since then are still served. `eval:index --offline` also needs the vector length that the last online `eval:index` recorded; adding `settings.dims` to a service later would embed the whole corpus again.
+- `hatch run eval:cache-purge -- --list` lists the local entries of proxied services per layer and epoch. `-- --layer <uid>` deletes those of one layer, under every epoch and every proxy in the directory, and `-- --all` deletes all of them (`--dir` for a cache directory other than `.cache`). Purge with no run going on, and do it when the work ends: expiry is only enforced when the harness runs.
+- When a layer that yours reads from was closed or withdrawn and is available again, the proxy can return to an earlier epoch, and local entries from before are then used again if no run happened in between. Then run `hatch run eval:cache-purge -- --layer <uid>` with no run going on (`--list` shows the uid of your layer); its cached search results go with it.
+- The Elasticsearch index holds vectors that came through the proxy. `eval:cache-purge` does not touch it: after a refresh at the proxy, or at a deletion date, rebuild or delete the index by hand.
+- Entries cached before a service was declared proxied are removed one by one as they are looked up; delete the cache directory to remove the rest at once.
 
 ---
 

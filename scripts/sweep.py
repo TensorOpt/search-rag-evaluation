@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, Sequence
 
 import benchmark.config as config
+from benchmark.common.cache import CacheStateError
 from benchmark.common.logging_setup import get_logger, setup_logging
 from benchmark.config import ConfigError, ResolvedConfig, load_config
 from benchmark.evaluation.metrics import Metrics
@@ -241,6 +242,7 @@ def run_sweep(
     *,
     output_dir: str | Path = DEFAULT_SWEEP_DIR,
     cache: Any = None,
+    offline: bool = False,
 ) -> Path:
     """Run one sweep ``axis`` over ``cfg`` and write the diagnostic CSV; return its path.
 
@@ -248,9 +250,9 @@ def run_sweep(
     Opens the config's cache when the caller passes none (so repeated retrieval across cells is
     memoized on a real run); offline tests pass ``cache=None`` with caching disabled.
     """
-    runner = ExperimentRunner()
     own_cache = cache is None
-    live_cache = config.open_cache(cfg.cache) if own_cache else cache
+    live_cache = config.open_cache(cfg.cache, cfg.services, offline=offline) if own_cache else cache
+    runner = ExperimentRunner(offline=offline, cache=live_cache)  # one cache, one state check
     try:
         if axis == "rerank_window":
             rows = _sweep_rerank_window(runner, cfg, live_cache)
@@ -275,6 +277,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--axis", required=True, choices=AXES, help="the parameter axis to sweep")
     parser.add_argument("--config", default="config.yaml", help="path to the config file")
     parser.add_argument("--out", default=DEFAULT_SWEEP_DIR, help="directory for the sweep CSV")
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="call no provider and no proxy: serve from the cache, end the run on a miss",
+    )
     return parser.parse_args(argv)
 
 
@@ -283,8 +290,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     setup_logging(timestamp=cfg.timestamp)
     try:
-        run_sweep(cfg, args.axis, output_dir=args.out)
-    except IndexNotReadyError as exc:
+        run_sweep(cfg, args.axis, output_dir=args.out, offline=args.offline)
+    except (IndexNotReadyError, CacheStateError, ConfigError) as exc:
         # rerank_window / rrf_k rescore over the existing index; bm25_k1_b builds its own scratch one.
         log.error("%s", exc)
         return 1

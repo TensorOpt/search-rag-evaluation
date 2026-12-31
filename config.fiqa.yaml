@@ -78,8 +78,9 @@ metrics:                        # ONE relevance policy over ALL SIX metrics (§7
   relevance_threshold: 0.5      # binary-relevance cut for precision/recall + R + qrels digest
 cutoff: 10                      # point/quality metrics @10 (avg_relevance, ndcg@10, precision@10)
 top_k: 100                      # uniform retrieval depth: fuser.window == rerank_window_size == top_k (§5.3)
-# The harness's own disk cache: a second run is served from .cache and never reaches a provider or a
-# proxy in front of it. Set enabled: false to measure reuse through a proxy.
+# The harness's own disk cache: a second run is served from .cache and reaches no provider; a proxy
+# under cache.proxy_url gets one state call. Set enabled: false to measure reuse through a proxy.
 cache:                          # persistent inference/result cache (docs/architecture.md §5.5)
   enabled: true                 # block ABSENT -> disabled; embeddings/rerank/searcher lists memoized
   dir: .cache                   # single sqlite file (.cache/inference.sqlite), gitignored; `rm -rf .cache` to clear
+  # proxy_url: https://proxy.example  # a caching proxy that services' base_url is under (architecture.md §5.5)

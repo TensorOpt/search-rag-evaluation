@@ -13,12 +13,16 @@ from __future__ import annotations
 
 import io
 import json
+import math
+import traceback
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
 
+from benchmark.common import cache
 from benchmark.embedding import make_embedder
 from benchmark.providers import inference as providers
 from benchmark.providers.inference import (
@@ -31,6 +35,7 @@ from benchmark.providers.inference import (
     VoyageReranker,
 )
 from benchmark.reranking import make_reranker
+from tests.unit.fake_proxy import FakeServer, Handler
 
 
 class _Resp:
@@ -38,6 +43,7 @@ class _Resp:
 
     def __init__(self, payload: Any) -> None:
         self._body = json.dumps(payload).encode("utf-8")
+        self.headers: dict[str, str] = {}
 
     def read(self) -> bytes:
         return self._body
@@ -387,3 +393,278 @@ def test_reranker_empty_documents_not_counted(monkeypatch: pytest.MonkeyPatch) -
     reranker = CohereReranker("co", {"api_key": "k", "model_id": "m"})
     reranker.rerank_scores("q", [])
     assert reranker.counters() == {"n_calls": 0, "n_docs": 0, "n_tokens": 0}  # no round trip, no count
+
+
+# --- the failure model over a real socket (§5.4) ----------------------------------------------
+
+
+@pytest.fixture
+def serve(local_http: None) -> Iterator[Callable[[Callable[[Handler], None]], FakeServer]]:
+    servers: list[FakeServer] = []
+
+    def _serve(respond: Callable[[Handler], None]) -> FakeServer:
+        servers.append(FakeServer(respond))
+        return servers[-1]
+
+    yield _serve
+    for server in servers:
+        server.close()
+
+
+@pytest.fixture
+def slept(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    waits: list[float] = []
+    monkeypatch.setattr(providers.time, "sleep", waits.append)
+    return waits
+
+
+def _connector(url: str, **settings: Any) -> OpenAIEmbedder:
+    return OpenAIEmbedder("oai", {"api_key": "sk-secret", "model_id": "m", "base_url": url, **settings})
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_should_retry_false_is_final_on_502_503_504(
+    serve: Any, slept: list[float], status: int
+) -> None:
+    server = serve(lambda h: h.reply(status, {"e": 1}, {"x-should-retry": " False "}))
+    with pytest.raises(ProviderError) as excinfo:
+        _connector(server.url).embed_documents(["a"])
+    assert (excinfo.value.status, len(server.requests), slept) == (status, 1, [])
+
+
+def test_other_should_retry_values_still_retry(serve: Any, slept: list[float]) -> None:
+    server = serve(lambda h: h.reply(503, {}, {"x-should-retry": "true"}))
+    with pytest.raises(ProviderError):
+        _connector(server.url, max_retries=1).embed_documents(["a"])
+    assert len(server.requests) == 2
+
+
+def test_408_is_one_attempt(serve: Any, slept: list[float]) -> None:
+    server = serve(lambda h: h.reply(408, {}))
+    with pytest.raises(ProviderError) as excinfo:
+        _connector(server.url).embed_documents(["a"])
+    assert (excinfo.value.status, len(server.requests)) == (408, 1)
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+def test_retryable_statuses_make_six_attempts_with_doubling_waits(
+    serve: Any, slept: list[float], status: int
+) -> None:
+    server = serve(lambda h: h.reply(status, {}))
+    with pytest.raises(ProviderError):
+        _connector(server.url).embed_documents(["a"])
+    assert len(server.requests) == 6
+    assert slept == pytest.approx([1.0, 2.0, 4.0, 8.0, 16.0])
+
+
+@pytest.mark.parametrize("after_headers", [False, True], ids=["awaiting the answer", "mid body"])
+def test_own_timeout_is_one_attempt_and_a_provider_error(
+    serve: Any, slept: list[float], after_headers: bool
+) -> None:
+    server = serve(lambda h: h.hang(after_headers=after_headers))
+    with pytest.raises(ProviderError) as excinfo:
+        _connector(server.url, timeout=0.2).embed_documents(["a"])
+    assert (excinfo.value.status, len(server.requests), slept) == (None, 1, [])
+
+
+@pytest.mark.parametrize("how", ["drop", "cut"])
+def test_dropped_connection_and_cut_body_are_one_attempt_and_a_provider_error(
+    serve: Any, slept: list[float], how: str
+) -> None:
+    server = serve(lambda h: getattr(h, how)())
+    with pytest.raises(ProviderError) as excinfo:
+        _connector(server.url, timeout=0.5).embed_documents(["a"])
+    assert (excinfo.value.status, len(server.requests)) == (None, 1)
+
+
+def test_a_200_that_is_not_json_is_a_provider_error_without_its_body(serve: Any) -> None:
+    server = serve(lambda h: h.reply(200, b"<html>the prompt"))
+    with pytest.raises(ProviderError) as excinfo:
+        _connector(server.url).embed_documents(["a"])
+    assert "the prompt" not in str(excinfo.value)
+
+
+def test_refused_connection_is_retried(local_http: None, slept: list[float]) -> None:
+    server = FakeServer(lambda h: h.drop())
+    server.close()  # nothing listens on its port now
+    with pytest.raises(ProviderError) as excinfo:
+        _connector(server.url).embed_documents(["a"])
+    assert excinfo.value.status is None
+    assert len(slept) == 5
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ([{"X-Cache-Expires": "2027-01-02T03:04:05Z"}], 1798859045.0),
+        ([{"X-Cache-Expires": "never"}], math.inf),
+        ([{}], None),
+        ([{"X-Cache-Expires": "tomorrow"}], None),
+        ([{"X-Cache-Expires": "never"}, {"X-Cache-Expires": "2027-01-02T03:04:05Z"}], 1798859045.0),
+        ([{"X-Cache-Expires": "never"}, {}], None),
+    ],
+    ids=["date", "never", "absent", "malformed", "earliest of several", "one absent"],
+)
+def test_expiry_of_responses_is_reported(
+    serve: Any, headers: list[dict[str, str]], expected: float | None
+) -> None:
+    queue = [{"X-Cache-Expires": "2000-01-01T00:00:00Z"}, *headers]  # the first answers the probe
+
+    def respond(handler: Handler) -> None:
+        handler.reply(200, {"data": [{"index": 0, "embedding": [1.0]}]}, queue.pop(0))
+
+    connector = _connector(serve(respond).url, batch_size=1)
+    assert connector.dim == 1
+    connector.take_expiry_headers()  # what the probe left
+    connector.embed_documents(["a"] * len(headers))
+    reported = cache.earliest_expiry(connector.take_expiry_headers())
+    assert reported == (None if expected is None else pytest.approx(expected, abs=1e-6))
+    assert connector.take_expiry_headers() == []
+
+
+# --- the state call (§5.5) --------------------------------------------------------------------
+
+_OPEN = {"layer": "ly_a", "state": "open", "epoch": "e1"}
+
+
+def _fetch(url: str, **kwargs: Any) -> Any:
+    return providers.fetch_proxy_state(url, "sk-secret", **kwargs)
+
+
+def test_state_call_is_a_get_with_bearer_no_body_and_120_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[urllib.request.Request, Any]] = []
+
+    def fake_open(self: Any, request: urllib.request.Request, data: Any = None, timeout: Any = None) -> Any:
+        seen.append((request, timeout))
+        return _Resp(_OPEN)
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
+    _fetch("http://proxy.example/base")
+    (request, timeout), = seen
+    assert request.full_url == "http://proxy.example/base/_proxy/state"
+    assert (request.get_method(), request.data, timeout) == ("GET", None, 120.0)
+    assert request.get_header("Authorization") == "Bearer sk-secret"
+
+
+@pytest.mark.parametrize("failure", ["503", "timeout", "dropped", "refused"])
+def test_state_call_retries_503_timeout_dropped_and_refused(
+    serve: Any, slept: list[float], failure: str
+) -> None:
+    respond: dict[str, Callable[[Handler], None]] = {
+        "503": lambda h: h.reply(503, {}),
+        "timeout": lambda h: h.hang(),
+        "dropped": lambda h: h.drop(),
+        "refused": lambda h: h.drop(),
+    }
+    server = serve(respond[failure])
+    if failure == "refused":
+        server.close()
+    with pytest.raises(cache.CacheStateError):
+        _fetch(server.url, timeout=0.05)
+    assert len(slept) == 5
+    assert len(server.requests) == (0 if failure == "refused" else 6)
+
+
+def test_state_call_stops_on_should_retry_false(serve: Any, slept: list[float]) -> None:
+    server = serve(lambda h: h.reply(503, {}, {"x-should-retry": "false"}))
+    with pytest.raises(cache.CacheStateError, match="503"):
+        _fetch(server.url)
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_state_call_401_403_404_are_one_attempt_each(
+    serve: Any, slept: list[float], status: int
+) -> None:
+    server = serve(lambda h: h.reply(status, {}))
+    with pytest.raises(cache.CacheStateError, match=str(status)) as excinfo:
+        _fetch(server.url)
+    assert len(server.requests) == 1
+    assert ("cache.proxy_url" in str(excinfo.value)) == (status == 404)
+
+
+def test_state_call_does_not_follow_a_redirect(serve: Any) -> None:
+    other = serve(lambda h: h.reply(200, _OPEN))
+    server = serve(lambda h: h.reply(302, {}, {"Location": other.url + "/_proxy/state"}))
+    with pytest.raises(cache.CacheStateError, match="302"):
+        _fetch(server.url)
+    assert other.requests == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [_OPEN, {"layer": "ly_a", "state": "closed", "epoch": None},
+     {"layer": "ly_a", "state": "purged", "epoch": None}],
+    ids=["open", "closed", "purged"],
+)
+def test_state_answer_open_closed_purged(serve: Any, answer: dict[str, Any]) -> None:
+    server = serve(lambda h: h.reply(200, answer))
+    assert _fetch(server.url) == cache.ProxyState(**answer)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [b"<html>", [], {"state": "open", "epoch": "e"}, {"layer": "ly_a", "epoch": "e"},
+     {"layer": "ly_a", "state": "closed"}, {"layer": "ly_a", "state": "frozen", "epoch": "e"},
+     {"layer": "ly_a", "state": "open", "epoch": None}, {"layer": "", "state": "open", "epoch": "e"}],
+)
+def test_malformed_state_answer_is_an_error(serve: Any, answer: Any) -> None:
+    server = serve(lambda h: h.reply(200, answer))
+    with pytest.raises(cache.CacheStateError):
+        _fetch(server.url)
+    assert len(server.requests) == 1
+
+
+def _shown(error: BaseException) -> str:
+    """What an uncaught ``error`` would print. The token is passed to the calls below in a variable,
+    so that the quoted source lines do not hold it."""
+    return "".join(traceback.format_exception(error))
+
+
+@pytest.mark.parametrize("status", [500, 401, 200])
+def test_state_error_holds_no_token_and_no_body(
+    serve: Any, slept: list[float], caplog: pytest.LogCaptureFixture, status: int
+) -> None:
+    body = b"sk-secret BODYTEXT"
+    server = serve(lambda h: h.reply(status, body))
+    token = body.decode().split()[0]
+    with pytest.raises(cache.CacheStateError) as excinfo:
+        providers.fetch_proxy_state(server.url, token)
+    shown = _shown(excinfo.value) + caplog.text
+    assert "sk-secret" not in shown and "BODYTEXT" not in shown
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__suppress_context__  # the ProviderError with the body is not printed
+
+
+def test_state_call_with_an_unsendable_key_does_not_show_it() -> None:
+    token = "sk-secret" + chr(10)  # this line is not in the traceback: the call below is
+    with pytest.raises(cache.CacheStateError) as excinfo:
+        providers.fetch_proxy_state("http://127.0.0.1:1", token)
+    assert "sk-secret" not in _shown(excinfo.value)  # http.client's message holds the header
+    assert excinfo.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    ("respond", "stops"),
+    [
+        (lambda h: h.reply(429, {}), False),
+        (lambda h: h.reply(503, {}), False),
+        (lambda h: h.reply(503, {}, {"x-should-retry": "false"}), False),
+        (lambda h: h.drop(), True),
+        (lambda h: h.hang(), True),
+        (lambda h: h.reply(401, {}), False),
+        (lambda h: h.reply(404, {}), False),
+        (lambda h: h.reply(302, {}, {"Location": "/x"}), False),
+        (lambda h: h.reply(200, []), False),
+        (lambda h: h.reply(200, b"<html>"), False),
+    ],
+    ids=["429", "503", "503 final", "dropped", "timeout", "401", "404", "redirect", "malformed", "not JSON"],
+)
+def test_state_error_tells_whether_the_proxy_could_be_asked(
+    serve: Any, slept: list[float], respond: Callable[[Handler], None], stops: bool
+) -> None:
+    with pytest.raises(cache.CacheStateError) as excinfo:
+        _fetch(serve(respond).url, timeout=0.05)
+    assert isinstance(excinfo.value, cache.ProxyUnreachableError) == stops
